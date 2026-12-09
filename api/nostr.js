@@ -4,6 +4,13 @@ import probeImageSize from 'probe-image-size'
 import {nip05, nip19, SimplePool} from "nostr-tools";
 import {Everything} from "everything-sdk";
 
+// NIP-72 moderated communities (Reddit-style). NIP-29 relay groups are future work.
+const KIND_NOTE = 1
+const KIND_COMMUNITY = 34550
+const KIND_COMMUNITY_POST = 1111
+const KIND_APPROVAL = 4550
+const KIND_PROFILE = 0
+
 const urlRegex = /https?:\/\/(?:www\.)?([-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6})\b[-a-zA-Z0-9()@:%_+.~#?&\/=]*/gm
 const onlyUrlRegex = new RegExp(`^${urlRegex.source}$`)
 const tagRegex = /(#\[(\d+)])/gm
@@ -12,11 +19,7 @@ const nostrRegex = /(nostr:(\w+))/gm
 
 const imageBaseUrl = process.env.VERCEL_ENV ? `reddit-to-nostr-images.vercel.app` : 'preview.redd.it';
 
-
-async function getEvents({limit, filter = {}}) {
-    const pool = new SimplePool()
-
-    const relays = [
+const DEFAULT_RELAYS = [
         // "wss://relay.damus.io",
         // "wss://nostr-pub.wellorder.net",
         // "wss://nostr.mom",
@@ -60,14 +63,126 @@ async function getEvents({limit, filter = {}}) {
         // "wss://nostr.rocks",
         // "wss://nostr.fmt.wiz.biz",
         // "wss://nostr.orangepill.dev"
-    ]
+]
 
-    const {filterFunc, ...relayFilter} = filter
+/** Split Everything `host:entity` into [entity, host?] (same rules as other adapters). */
+function splitEntity(value) {
+    const at = value.indexOf('@')
+    if (at !== -1) {
+        return [value.slice(0, at), value.slice(at + 1) || undefined]
+    }
+    const colon = value.lastIndexOf(':')
+    if (colon !== -1 && value.includes('.', 0) && colon > value.indexOf('.')) {
+        return [value.slice(colon + 1), value.slice(0, colon) || undefined]
+    }
+    return [value, undefined]
+}
+
+function decodePubkeyHint(hint) {
+    if (!hint) return undefined
+    if (/^[0-9a-f]{64}$/i.test(hint)) return hint.toLowerCase()
+    if (hint.startsWith('npub')) {
+        try {
+            return nip19.decode(hint).data
+        } catch {
+            return undefined
+        }
+    }
+    return undefined
+}
+
+function parseCommunityRef(group) {
+    const [entity, host] = splitEntity(group || '')
+    let authorPubkey = decodePubkeyHint(host)
+
+    if (!authorPubkey && entity.includes(':')) {
+        const colon = entity.indexOf(':')
+        const maybePubkey = entity.slice(0, colon)
+        const decoded = decodePubkeyHint(maybePubkey)
+        if (decoded) {
+            authorPubkey = decoded
+            return {dTag: entity.slice(colon + 1), authorPubkey, publicName: group}
+        }
+    }
+
+    return {dTag: entity, authorPubkey, publicName: group}
+}
+
+function communityCoordinate(pubkey, dTag) {
+    return `${KIND_COMMUNITY}:${pubkey}:${dTag}`
+}
+
+function deduplicateCommunityDefinitions(events) {
+    const byCoord = {}
+    for (const event of events) {
+        const d = event.tags?.find(tag => tag[0] === 'd')?.[1]
+        if (!d) continue
+        const coord = communityCoordinate(event.pubkey, d)
+        if (!byCoord[coord] || event.created_at > byCoord[coord].created_at) {
+            byCoord[coord] = event
+        }
+    }
+    return Object.values(byCoord)
+}
+
+function parseCommunityFromEvent(event) {
+    const dTag = event.tags?.find(tag => tag[0] === 'd')?.[1] ?? ''
+    const name = event.tags?.find(tag => tag[0] === 'name')?.[1] ?? dTag
+    const description = event.tags?.find(tag => tag[0] === 'description')?.[1] ?? ''
+    const imageTag = event.tags?.find(tag => tag[0] === 'image')
+    const moderators = (event.tags ?? [])
+        .filter(tag => tag[0] === 'p' && tag[3] === 'moderator')
+        .map(tag => tag[1])
+    const relays = (event.tags ?? [])
+        .filter(tag => tag[0] === 'relay')
+        .map(tag => tag[1])
+        .filter(Boolean)
+    return {
+        event,
+        dTag,
+        name,
+        description,
+        image: imageTag?.[1],
+        imageSize: imageTag?.[2],
+        moderators,
+        relays,
+        coordinate: communityCoordinate(event.pubkey, dTag),
+        pubkey: event.pubkey,
+    }
+}
+
+export async function resolveCommunity(group) {
+    const {dTag, authorPubkey} = parseCommunityRef(group)
+    if (!dTag) return null
+
+    const filter = {kinds: [KIND_COMMUNITY], '#d': [dTag]}
+    if (authorPubkey) filter.authors = [authorPubkey]
+
+    const events = deduplicateCommunityDefinitions(await getEvents({limit: 25, filter}))
+    if (!events.length) return null
+
+    if (!authorPubkey && events.length > 1) {
+        events.sort((left, right) => right.created_at - left.created_at)
+    }
+
+    return parseCommunityFromEvent(events[0])
+}
+
+function relaysForCommunity(community) {
+    if (!community?.relays?.length) return DEFAULT_RELAYS
+    return [...new Set([...community.relays, ...DEFAULT_RELAYS])]
+}
+
+async function getEvents({limit, filter = {}, relays = DEFAULT_RELAYS}) {
+    const pool = new SimplePool()
+
+    const {filterFunc, kinds, ...relayFilter} = filter
+    const eventKinds = kinds ?? [KIND_NOTE]
 
     let events = await pool.list(relays, [
         {
             limit,
-            kinds: [1],
+            kinds: eventKinds,
             ...relayFilter
         }
     ])
@@ -77,6 +192,164 @@ async function getEvents({limit, filter = {}}) {
     }
 
     return events.sort((eventLeft, eventRight) => eventRight.created_at - eventLeft.created_at);
+}
+
+function deduplicateById(events) {
+    const seen = new Set()
+    const out = []
+    for (const event of events) {
+        if (seen.has(event.id)) continue
+        seen.add(event.id)
+        out.push(event)
+    }
+    return out
+}
+
+function isCommunityTopLevel(event, coordinate) {
+    const matchesCommunity = (tagName) =>
+        (event.tags ?? []).some(tag => tag[0] === tagName && tag[1] === coordinate)
+
+    if (event.kind === KIND_COMMUNITY_POST) {
+        const scopedToCommunity = matchesCommunity('A') || matchesCommunity('a')
+        const hasParent = (event.tags ?? []).some(
+            tag => (tag[0] === 'e' || tag[0] === 'E') && tag[3] !== 'mention'
+        )
+        return scopedToCommunity && !hasParent
+    }
+    if (event.kind === KIND_NOTE) {
+        return matchesCommunity('a') && isNotReply(event)
+    }
+    return false
+}
+
+/**
+ * When moderator kind-4550 approvals exist on relays, only approved posts are returned.
+ * If relays return no approvals, all posts are shown (relays may not index approvals).
+ */
+async function filterByModeratorApprovals(events, community) {
+    const moderators = community.moderators ?? []
+    if (!moderators.length) return events
+
+    const approvals = await getEvents({
+        limit: 500,
+        relays: relaysForCommunity(community),
+        filter: {
+            kinds: [KIND_APPROVAL],
+            '#a': [community.coordinate],
+        }
+    })
+
+    const moderatorApprovals = approvals.filter(approval => moderators.includes(approval.pubkey))
+    if (!moderatorApprovals.length) {
+        return events
+    }
+
+    const approvedIds = new Set()
+    for (const approval of moderatorApprovals) {
+        const eventId = approval.tags?.find(tag => tag[0] === 'e')?.[1]
+        if (eventId) approvedIds.add(eventId)
+    }
+
+    return events.filter(event => approvedIds.has(event.id))
+}
+
+async function getEventById(id) {
+    const events = await getEvents({
+        limit: 1,
+        filter: {ids: [id], kinds: [KIND_COMMUNITY_POST, KIND_NOTE]}
+    })
+    return events[0]
+}
+
+export async function getCommunityPosts(limit, group, relayFilter = {}) {
+    const community = await resolveCommunity(group)
+    const publicName = parseCommunityRef(group).publicName || community?.name || group
+    const coordinate = community?.coordinate
+
+    let events = []
+    if (coordinate) {
+        const shared = {
+            limit,
+            relays: relaysForCommunity(community),
+            filter: {
+                ...relayFilter,
+                filterFunc: event => isCommunityTopLevel(event, coordinate)
+            }
+        }
+        const [nip72Posts, legacyPosts] = await Promise.all([
+            getEvents({
+                ...shared,
+                filter: {...shared.filter, kinds: [KIND_COMMUNITY_POST], '#A': [coordinate]}
+            }),
+            getEvents({
+                ...shared,
+                filter: {...shared.filter, kinds: [KIND_NOTE], '#a': [coordinate]}
+            }),
+        ])
+        events = deduplicateById([...nip72Posts, ...legacyPosts])
+        events = await filterByModeratorApprovals(events, community)
+    } else {
+        events = await getEvents({
+            limit,
+            filter: {
+                kinds: [KIND_NOTE],
+                '#t': [parseCommunityRef(group).dTag],
+                filterFunc: isNotReply,
+                ...relayFilter
+            }
+        })
+    }
+
+    const authors = await getEventAuthors(events)
+    return {
+        kind: "Listing",
+        data: {
+            after: events[events.length - 1]?.created_at,
+            dist: events.length,
+            modhash: "",
+            geo_filter: null,
+            children: await Promise.all(events.map(event => convertEventToPost(event, authors, publicName))),
+            before: null
+        }
+    }
+}
+
+export async function getGroup(group) {
+    const {dTag, publicName} = parseCommunityRef(group)
+    const community = await resolveCommunity(group)
+
+    if (!community) {
+        return Everything.group({
+            name: `t5_${dTag}`,
+            display_name: dTag,
+            display_name_prefixed: `r/${publicName || dTag}`,
+            public_description: '',
+            subreddit_type: 'public',
+            url: `/r/${publicName || dTag}/`,
+        })
+    }
+
+    let iconSize = null
+    if (community.imageSize) {
+        const [width, height] = community.imageSize.split('x').map(Number)
+        if (width && height) iconSize = [width, height]
+    }
+
+    return Everything.group({
+        name: `t5_${community.coordinate}`,
+        display_name: community.name,
+        display_name_prefixed: `r/${publicName || community.name}`,
+        title: community.name,
+        public_description: community.description,
+        description: community.description,
+        icon_img: community.image ?? '',
+        community_icon: community.image ?? '',
+        icon_size: iconSize,
+        subreddit_type: 'public',
+        url: `/r/${publicName || community.name}/`,
+        created: community.event.created_at,
+        created_utc: community.event.created_at,
+    })
 }
 
 export async function getPubkey(user) {
@@ -102,7 +375,7 @@ export async function getUser(pubkey) {
     const user = JSON.parse(deduplicateEventsByLatestVersion(await getEvents({
         limit: 1,
         filter: {
-            kinds: [0],
+            kinds: [KIND_PROFILE],
             authors: [pubkey]
         }
     }))[0]?.content || '{}')
@@ -131,7 +404,7 @@ async function getEventAuthors(events) {
     const authors = [...new Set(events.map(event => event.pubkey))]
     const authorEvents = deduplicateEventsByLatestVersion(await getEvents({
         filter: {
-            kinds: [0],
+            kinds: [KIND_PROFILE],
             authors
         }
     }))
@@ -173,27 +446,33 @@ function deduplicateEventsByLatestVersion(events) {
 }
 
 export async function getNestedComments(ids, limit, filter = {}, subreddit) {
-    const post = await getPosts(1,
-        {
-            ids: [ids.postId]
-        }, subreddit
-    )
-
-    if (ids.commentId) {
-        var comment = (await getEvents({
-            limit: 1,
-            filter: {
-                ids: [ids.commentId]
-            }
-        }))[0]
+    const postEvent = await getEventById(ids.postId)
+    const post = {
+        kind: "Listing",
+        data: {
+            after: null,
+            dist: postEvent ? 1 : 0,
+            modhash: "",
+            geo_filter: null,
+            children: postEvent
+                ? [await convertEventToPost(postEvent, await getEventAuthors([postEvent]), subreddit)]
+                : [],
+            before: null
+        }
     }
 
+    let comment
+    if (ids.commentId) {
+        comment = await getEventById(ids.commentId)
+    }
+
+    const replyKinds = [KIND_COMMUNITY_POST, KIND_NOTE]
     const events = await getEvents({
         limit,
         filter: {
+            kinds: replyKinds,
             filterFunc: isReply,
             '#e': [ids.postId],
-            ids: comment ? [...new Set(comment.tags.filter(tag => tag[0] === "e").map(tag => tag[1]))] : undefined,
             ...filter
         },
     });
@@ -202,6 +481,7 @@ export async function getNestedComments(ids, limit, filter = {}, subreddit) {
         const replyEvents = await getEvents({
             limit,
             filter: {
+                kinds: replyKinds,
                 filterFunc: isReply,
                 '#e': [ids.commentId],
                 ...filter
@@ -231,6 +511,7 @@ export async function getFlatComments(limit, filter = {}, subreddit) {
     const events = await getEvents({
         limit,
         filter: {
+            kinds: [KIND_COMMUNITY_POST, KIND_NOTE],
             filterFunc: isReply,
             ...filter
         }
@@ -258,6 +539,7 @@ export async function getPostsAndComments(limit, filter = {}, subreddit) {
     const events = await getEvents({
         limit,
         filter: {
+            kinds: [KIND_NOTE, KIND_COMMUNITY_POST],
             ...filter
         }
     });
@@ -287,7 +569,7 @@ export async function getPostsAndComments(limit, filter = {}, subreddit) {
 function getReplyIds(event) {
     const ids = {}
     for (const tag of event.tags || []) {
-        if (tag[0] === "e") {
+        if (tag[0] === "e" || tag[0] === "E") {
             const eventId = tag[1];
             if (tag.length === 2) {
                 if (!ids.rootId) {
@@ -295,7 +577,6 @@ function getReplyIds(event) {
                 }
                 ids.replyId = eventId
             } else if (tag.length >= 4) {
-                const eventId = tag[1];
                 const marker = tag[3];
 
                 //TODO: Consider if there is no marker
@@ -396,12 +677,12 @@ export const processContent = async event => {
     return {content, mediaMetadata}
 }
 
-export const isReply = event => event.tags
-    .filter(tag => tag[0] === "e")
+export const isReply = event => (event.tags ?? [])
+    .filter(tag => tag[0] === "e" || tag[0] === "E")
     .some(tag => tag[3] !== "mention")
 
 async function convertEventToPost(event, authors, subreddit = "") {
-    let title = subject(event)
+    let title = subject(event) || event.tags?.find(tag => tag[0] === 'title')?.[1] || ''
     const subreddit_name_prefixed = `r/${subreddit}`
     const finalAuthor = author(authors[event.pubkey], event.pubkey)
     const author_fullname = `t2_${event.pubkey}`
@@ -416,11 +697,20 @@ async function convertEventToPost(event, authors, subreddit = "") {
     const contentTrimmed = event.content.trim();
     const match = contentTrimmed.match(onlyUrlRegex);
 
+    const linkTag = event.tags?.find(tag => tag[0] === 'r')?.[1]
+        || event.tags?.find(tag => tag[0] === 'url')?.[1]
+
     if (match) {
         var url = contentTrimmed
         var domain = match[1]
         var is_self = false
         var post_hint = "link"
+    } else if (linkTag && onlyUrlRegex.test(linkTag)) {
+        url = linkTag
+        const linkMatch = linkTag.match(onlyUrlRegex)
+        domain = linkMatch?.[1]
+        is_self = false
+        post_hint = "link"
     } else {
         const processed = await processContent(event)
 
@@ -488,106 +778,31 @@ function tagToUrl(event, substring, ...args) {
 }
 
 async function convertEventToComment(postId, event, authors, subreddit = "") {
-    const convertedData = {
-        kind: "t1",
-        data: {
-            subreddit_id: "",
-            approved_at_utc: null,
-            author_is_blocked: false,
-            comment_type: null,
-            link_title: "",
-            mod_reason_by: null,
-            banned_by: null,
-            ups: 0,
-            num_reports: null,
-            author_flair_type: "text",
-            total_awards_received: 0,
-            subreddit: "",
-            link_author: "",
-            likes: null,
-            replies: "",
-            user_reports: [],
-            saved: false,
-            id: "",
-            banned_at_utc: null,
-            mod_reason_title: null,
-            gilded: 0,
-            archived: false,
-            collapsed_reason_code: null,
-            no_follow: true,
-            author: "",
-            num_comments: 0,
-            can_mod_post: false,
-            send_replies: true,
-            parent_id: "",
-            score: 0,
-            author_fullname: "",
-            over_18: false,
-            report_reasons: null,
-            removal_reason: null,
-            approved_by: null,
-            controversiality: 0,
-            media_metadata: {},
-            body: "",
-            edited: false,
-            top_awarded_type: null,
-            downs: 0,
-            author_flair_css_class: null,
-            is_submitter: false,
-            collapsed: false,
-            author_flair_richtext: [],
-            author_patreon_flair: false,
-            body_html: "",
-            gildings: {},
-            collapsed_reason: null,
-            distinguished: null,
-            associated_award: null,
-            stickied: false,
-            author_premium: false,
-            can_gild: true,
-            link_id: "",
-            unrepliable_reason: null,
-            author_flair_text_color: null,
-            score_hidden: false,
-            permalink: "",
-            subreddit_type: "public",
-            link_permalink: "",
-            name: "",
-            author_flair_template_id: null,
-            subreddit_name_prefixed: "",
-            author_flair_text: null,
-            treatment_tags: [],
-            created: 0,
-            created_utc: 0,
-            awarders: [],
-            all_awardings: [],
-            locked: false,
-            author_flair_background_color: null,
-            collapsed_because_crowd_control: null,
-            mod_reports: [],
-            quarantine: false,
-            mod_note: null,
-            link_url: ""
-        }
-    }
-
     const processed = await processContent(event)
+    const replyIds = getReplyIds(event)
+    const directParentId = replyIds.replyId ?? postId
+    const subreddit_name_prefixed = subreddit ? `r/${subreddit}` : ''
+    const permalink = subreddit
+        ? `/r/${subreddit}/comments/${postId}/_/${event.id}/`
+        : `/comments/${postId}/_/${event.id}/`
 
-    convertedData.data.subreddit = subreddit
-    convertedData.data.author = author(authors[event.pubkey], event.pubkey);
-    convertedData.data.id = event.id;
-    convertedData.data.author_fullname = `t2_${event.pubkey}`
-    convertedData.data.link_id = `t3_${postId}`
-    // convertedData.data.link_id = `t3_7efd3372c0cbbd5b5f45cdedc14d58f28b8873e7673c642aeb7796177757e52e`
-    // convertedData.data.permalink = `/r/anything/comments/${postId}/something_here/${event.id}`
-    // convertedData.data.link_permalink = `https://www.reddit.com/r/anything/comments/${postId}/something_here/`
-    convertedData.data.body = processed.content;
-    convertedData.data.body_html = processed.content;
-    convertedData.data.media_metadata = processed.mediaMetadata;
-    convertedData.data.created = event.created_at;
-    convertedData.data.created_utc = event.created_at;
-
-    return convertedData;
+    return Everything.comment({
+        subreddit,
+        subreddit_name_prefixed,
+        author: author(authors[event.pubkey], event.pubkey),
+        id: event.id,
+        name: `t1_${event.id}`,
+        author_fullname: `t2_${event.pubkey}`,
+        link_id: `t3_${postId}`,
+        parent_id: directParentId === postId ? `t3_${postId}` : `t1_${directParentId}`,
+        body: processed.content,
+        body_html: processed.content,
+        media_metadata: processed.mediaMetadata,
+        created: event.created_at,
+        created_utc: event.created_at,
+        permalink,
+        link_permalink: permalink,
+    })
 }
 
 

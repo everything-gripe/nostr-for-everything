@@ -9,6 +9,11 @@ Nostr for Everything is an implementation of the Everything API guidelines for t
 - Seamless integration with Nostr service
 - Consolidated API access through the Everything middleware
 - Streamlined request handling
+- NIP-72 moderated communities (`kind:34550`) mapped to Reddit-style `/r/{name}` listings
+- Community posts via NIP-22 `kind:1111` (with legacy `kind:1` `a`-tag dual-read)
+- Moderator `kind:4550` approvals applied when present on connected relays (otherwise all posts are shown)
+
+Community identifiers follow Everything `host:entity` when needed, e.g. `authorPubkey:community-d` or `localhost:3000:community-d` for the community `d` tag.
 
 ## Getting Started
 
